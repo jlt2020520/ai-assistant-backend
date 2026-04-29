@@ -33,7 +33,7 @@ LangChain 1.x 说明：
 
 # ===== 导入依赖 =====
 # 模型与消息
-from langchain_community.chat_models import ChatZhipuAI      # 智谱 AI 聊天模型
+from langchain_community.chat_models.zhipuai import ChatZhipuAI  # 智谱 AI 聊天模型 (LangChain 2.x)
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage  # 消息类型
 from langchain_core.prompts import ChatPromptTemplate         # Prompt 模板
 
@@ -42,7 +42,7 @@ from langchain_community.document_loaders import TextLoader   # 文本加载器
 from langchain_text_splitters import RecursiveCharacterTextSplitter    # 递归文本分割器
 
 # 向量化与检索
-from langchain_community.embeddings import ZhipuAIEmbeddings  # 智谱嵌入模型
+from langchain_community.embeddings.zhipuai import ZhipuAIEmbeddings  # 智谱嵌入模型 (LangChain 2.x)
 from langchain_community.vectorstores import DocArrayInMemorySearch  # 内存向量库
 
 # 工具库
