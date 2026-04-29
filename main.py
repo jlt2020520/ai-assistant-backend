@@ -18,7 +18,11 @@ app = FastAPI()
 # CORS - 允许 Vue访问
 app.add_middleware(
   CORSMiddleware,
-  allow_origins = ['http://localhost:5173'],
+  allow_origins = [
+    'http://localhost:5173',  # 本地开发
+    'https://lucent-mousse-b62a42.netlify.app',  # Netlify 部署
+    'https://*.netlify.app'  # 所有 Netlify 子域名
+  ],
   allow_methods = ['*'],
   allow_headers = ['*']
 )
