@@ -37,7 +37,14 @@ async def chat(message: str, stream: bool = False):
         async def generate():
             for chunk in bot.chat_stream(message):
                 yield f"data: {chunk}\n\n"
-        return StreamingResponse(generate(), media_type="text/event-stream")
+        return StreamingResponse(
+            generate(), 
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no"  # 禁用 Nginx 缓冲
+            }
+        )
     else:
         # 普通响应
         response = bot.chat(message, stream=False)
