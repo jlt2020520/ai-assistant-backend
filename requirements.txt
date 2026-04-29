@@ -7,4 +7,4 @@ langchain-text-splitters==0.0.1
 zhipuai==2.0.1
 docarray==0.40.0
 python-dotenv==1.0.0
-pydantic==2.5.0
+pydantic>=2.5.2,<3.0.0
