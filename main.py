@@ -1,4 +1,15 @@
 # main.py
+# 
+# 运行方式：
+# 1. 本地开发（热重载）：
+#    .\venv\Scripts\python -m uvicorn main:app --reload --port 8000
+#
+# 2. 生产环境：
+#    .\venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000
+#
+# 3. Railway/Render 等平台使用 Procfile：
+#    web: uvicorn main:app --host 0.0.0.0 --port $PORT
+#
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -30,6 +41,8 @@ app.add_middleware(
 # 全局 bot 实例
 bot = LangChainSmartBot()
 
+import asyncio
+
 @app.post('/api/chat')
 async def chat(message: str, stream: bool = False):
     if stream:
@@ -37,12 +50,14 @@ async def chat(message: str, stream: bool = False):
         async def generate():
             for chunk in bot.chat_stream(message):
                 yield f"data: {chunk}\n\n"
+                await asyncio.sleep(0.01)  # 让出控制权，确保立即发送
         return StreamingResponse(
             generate(), 
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no"  # 禁用 Nginx 缓冲
+                "X-Accel-Buffering": "no",  # 禁用 Nginx 缓冲
+                "Connection": "keep-alive"
             }
         )
     else:
@@ -77,8 +92,10 @@ async def upload_file(file: UploadFile = File(...)):
         bot._setup_rag()
         
         return {
-            "message": f"文件 '{file.filename}' 上传成功，知识库已更新",
-            "filename": file.filename
+            "data": {
+                "message": f"文件 '{file.filename}' 上传成功，知识库已更新",
+                "filename": file.filename
+            }
         }
     except Exception as e:
         return {"error": f"上传失败: {str(e)}"}
@@ -92,7 +109,9 @@ async def list_files():
         upload_dir.mkdir(exist_ok=True)  # 确保目录存在
         files = [f.name for f in upload_dir.iterdir() 
                  if f.suffix.lower() in ['.txt', '.md', '.pdf', '.docx']]
-        return {"files": files}
+        return {
+            "data": {"files": files}
+        }
     except Exception as e:
         return {"error": str(e)}
 
