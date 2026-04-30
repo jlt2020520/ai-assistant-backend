@@ -117,7 +117,13 @@ class LangChainSmartBot:
     weekdays = ['一', '二', '三', '四', '五', '六', '日']
     current_time = f"{now.strftime('%Y年%m月%d日')} 星期{weekdays[now.weekday()]}"
     self.system_message = SystemMessage(
-      content = f"你是一个helpful的助手，今天是{current_time}"
+      content = f"""你是一个 helpful 的 AI 助手，今天是{current_time}。
+
+回复格式要求：
+- 使用 Markdown 格式
+- 每个景点/要点单独一行，用换行分隔
+- 使用 **粗体** 突出关键信息
+- 适当使用列表和段落让内容更易读"""
     )
 
     # ===== 初始化记忆 =====
