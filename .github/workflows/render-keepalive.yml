@@ -8,4 +8,4 @@ jobs:
     steps:
       - name: Ping Render Service
         run: |
-          curl -s -o /dev/null -w "%{http_code}" https://ai-assistant-backend-g710.onrender.com//
+          curl -s -o /dev/null -w "%{http_code}" https://ai-assistant-backend-g710.onrender.com/
