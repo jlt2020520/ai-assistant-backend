@@ -45,6 +45,8 @@ python -m venv venv
 source venv/bin/activate  # Windows: .\venv\Scripts\activate
 pip install -r requirements.txt
 uvicorn main:app --reload
+
+# deactivate  退出.venv虚拟环境
 ```
 
 ### 前端部署

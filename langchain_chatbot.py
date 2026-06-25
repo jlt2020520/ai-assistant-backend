@@ -1,586 +1,1028 @@
 # langchain_chatbot.py
 """
-LangChain 综合对话机器人
-整合：基础对话 + 多轮记忆 + RAG知识库 + 命令系统
-对比 Day 16：代码量减少 60%，功能更完善
+LangChain 智能 Agent 系统 (优化版)
 
-学习目标：
-- 综合运用 LangChain 各个组件
-- 理解多轮记忆与 RAG 的结合使用
-- 学习如何根据用户意图切换不同的处理模式
+整合 Day 1-6 Agent + RAG + Prompt Engineering 知识，升级为完整 Agent 架构。
 
-核心功能：
-1. 普通对话：使用 SimpleMemory 保持上下文连贯
-2. RAG问答：基于知识库回答政策相关问题
-3. 智能判断：根据关键词自动选择使用哪种模式
-4. 命令系统：支持 quit/reset/save/stats 等控制命令
+核心能力:
+1. 智能意图路由: 自动判断用户请求类型，路由到正确的处理模块
+2. Agent 工具调用: 天气/搜索/计算/待办，带执行前检查和执行后反思
+3. RAG 知识库: 基于向量检索的知识问答，含反幻觉指令
+4. Agent 记忆: 短期+摘要+长期三层记忆系统
+5. 自我反思: 执行前检查(pre-check) + 执行后评估(post-eval)
 
-架构设计：
-- LangChainSmartBot: 主机器人类，协调各功能模块
-- SimpleMemory: 对话历史管理（同任务3）
-- _setup_rag(): 初始化知识库
-- _create_rag_func(): 创建 RAG 回答函数
-- chat(): 主对话逻辑，智能路由到不同模式
+架构:
+用户请求 → _classify_intent() → 意图路由
+  ├─ 工具类意图 → _agent_tool_call() → 工具选择→检查→执行→反思→修正
+  ├─ 知识库意图 → RAG 模式（检索→增强→生成，含反幻觉）
+  └─ 闲聊意图 → 普通对话（AgentMemory 上下文）
 
-LangChain 1.x 说明：
-- RetrievalQA 和 ConversationChain 已被移除
-- 新趋势：显式组装组件，代码更清晰
-- 优势：每个步骤透明可控，易于调试
-
-安装依赖：
-    pip install langchain langchain-community langchain-text-splitters docarray
+模型: ChatZhipuAI (glm-4)
 """
 
-# ===== 导入依赖 =====
-# 模型与消息
-from langchain_community.chat_models import ChatZhipuAI  # 智谱 AI 聊天模型 (LangChain 0.2.x)
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage  # 消息类型
-from langchain_core.prompts import ChatPromptTemplate         # Prompt 模板
+from __future__ import annotations
 
-# 文档处理
-from langchain_community.document_loaders import TextLoader   # 文本加载器
-from langchain_text_splitters import RecursiveCharacterTextSplitter    # 递归文本分割器
+import json
+import logging
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterator, Optional
 
-# 向量化与检索
-from langchain_community.embeddings import ZhipuAIEmbeddings  # 智谱嵌入模型 (LangChain 0.2.x)
-from langchain_community.vectorstores import DocArrayInMemorySearch  # 内存向量库
+from dotenv import load_dotenv
 
-# 工具库
-from datetime import datetime    # 时间处理
-import os                      # 环境变量
-import json                    # JSON 序列化（保存对话）
-from dotenv import load_dotenv  # 加载 .env 文件
-from pathlib import Path        # 路径处理
+from langchain_community.chat_models import ChatZhipuAI
+from langchain_community.document_loaders import TextLoader
+from langchain_community.embeddings import ZhipuAIEmbeddings
+from langchain_community.vectorstores import DocArrayInMemorySearch
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-# ===== 加载环境变量 =====
-# 从 .env 文件读取 ZHIPU_API_KEY
+from memory import AgentMemory
+from tools import TOOLS, execute_tool, get_tools_description, get_tool_by_intent
+
+# 加载 .env 文件中的环境变量
+# 开发时可将 API Key 写在 .env 文件里，避免硬编码到代码中
 load_dotenv()
 
-class SimpleMemory:
-  """
-  简化的对话记忆管理类（同任务3）
-  """
+# =====================================================================
+# 日志配置
+# =====================================================================
+# 日志级别说明:
+#   DEBUG   - 开发调试信息（最详细）
+#   INFO    - 正常运行信息（生产推荐）
+#   WARNING - 警告信息（不影响运行）
+#   ERROR   - 错误信息（功能受损）
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("agent")
 
-  def __init__(self):
-    self.messages = []
 
-  def add_user_message(self, content):
-    self.messages.append(HumanMessage(content = content))
+# =====================================================================
+# 类型别名
+# =====================================================================
+# 使用类型别名让代码更易读，同时也方便 IDE 提供智能提示
+ToolCallResult = dict[str, Any]  # {"tool": str, "params": dict, ...}
+# {"answer": str, "mode": str, "tool_calls": list}
+ChatResult = dict[str, Any]
+# {"type": "text"|"mode"|"tool_call"|"done", "content": ...}
+StreamEvent = dict[str, Any]
 
-  def add_ai_message(self, content):
-    self.messages.append(AIMessage(content = content))
 
-  def get_messages(self):
-    return self.messages
-
-  def clear(self):
-    self.messages = []
-
+# =====================================================================
+# LangChainSmartBot - 智能 Agent 主类
+# =====================================================================
 class LangChainSmartBot:
-  """
-  智能对话机器人（LangChain 1.x 版）
-  
-  功能模块：
-  1. 普通对话：使用 SimpleMemory 保持多轮上下文
-  2. RAG问答：基于向量知识库回答政策问题
-  3. 智能路由：根据关键词自动切换模式
-  
-  设计要点：
-  - RAG 回答不进入对话记忆（避免知识库内容污染日常对话）
-  - 普通对话自动保存历史，支持上下文理解
-  - 命令系统提供会话管理功能
-  
-  对比 Day 16：
-  - Day 16: 200+ 行代码，手动管理所有逻辑
-  - Day 17: 约 150 行代码，使用 LangChain 组件，更模块化
-  """
-
-  def __init__(self, model = 'chatglm_turbo'):
     """
-    初始化机器人
-    
-    参数:
-        model: 智谱 AI 模型名称，默认 'chatglm_turbo'
+    智能 Agent 系统
+
+    设计原则:
+    - RAG 回答不进入对话记忆（避免知识库内容污染日常对话）
+    - 工具调用结果不进入对话记忆（避免重复信息）
+    - 普通对话自动保存记忆，支持上下文理解
+    - 长期记忆跨会话保留（用户偏好）
+
+    优化点:
+    - 正则表达式预编译，避免每次调用重新编译
+    - 规则引擎替代 LLM 做反思判断，节省 token
+    - 工具调用拆分为6个独立小方法，降低圈复杂度
+    - chat/chat_stream 共用 _resolve_intent/_build_messages 消除重复
     """
-    # ===== 初始化 LLM =====
-    # ChatZhipuAI 是 LangChain 封装的智谱 AI 接口
-    # temperature=0.7: 平衡创造性和确定性
-    self.llm = ChatZhipuAI(
-      api_key = os.getenv('ZHIPU_API_KEY'),
-      model = model,
-      temperature = 0.7
-    )
 
-    # ===== 构建 System Prompt =====
-    # 包含当前时间信息，让 AI 知道"今天"是哪一天
-    now = datetime.now()
-    weekdays = ['一', '二', '三', '四', '五', '六', '日']
-    current_time = f"{now.strftime('%Y年%m月%d日')} 星期{weekdays[now.weekday()]}"
-    self.system_message = SystemMessage(
-      content = f"""你是一个 helpful 的 AI 助手，今天是{current_time}。
+    # -----------------------------------------------------------------
+    # 类常量（所有实例共享，节省内存）
+    # -----------------------------------------------------------------
 
-回复格式要求：
-- 使用 Markdown 格式
-- 每个景点/要点单独一行，用换行分隔
-- 使用 **粗体** 突出关键信息
-- 适当使用列表和段落让内容更易读"""
-    )
+    # 意图路由表: 意图名称 → {处理模式, 关联工具列表}
+    # handler 可选值: "tool"(工具调用) / "rag"(知识库) / "chat"(闲聊)
+    INTENTS = {
+        "天气查询": {"handler": "tool", "tools": ["weather"]},
+        "知识搜索": {"handler": "tool", "tools": ["search"]},
+        "数学计算": {"handler": "tool", "tools": ["calculator"]},
+        "任务管理": {"handler": "tool", "tools": ["todo_add", "todo_list", "todo_complete"]},
+        "知识库问答": {"handler": "rag"},
+        "闲聊": {"handler": "chat"},
+    }
 
-    # ===== 初始化记忆 =====
-    # SimpleMemory 封装了对话历史管理
-    self.memory = SimpleMemory()
-
-    # ===== 初始化 RAG =====
-    # rag_func 是创建的 RAG 回答函数
-    # None 表示知识库加载失败，将回退到普通对话
-    self.rag_func = None
-    self._setup_rag()  # 加载知识库
-
-    # ===== 会话统计 =====
-    # 用于追踪会话时长、消息数量等
-    self.session_start = datetime.now()
-    self.message_count = 0
-
-  def _setup_rag(self):
-    """
-    初始化知识库（如果不存在则创建示例）
-    
-    【2024-04-28 修改】支持多文件加载和智谱AI 64条限制处理
-    
-    修改内容：
-    1. 原来只加载 company_policy.txt，现在加载目录下所有 .txt 和 .md 文件
-    2. 原来使用 CharacterTextSplitter，现在改用 RecursiveCharacterTextSplitter 更智能分割
-    3. 新增片段数限制（最多60个），避免超过智谱AI embedding API 的64条限制
-    
-    执行流程：
-    1. 加载目录下所有 .txt/.md 文件（包括用户上传的）
-    2. 如果没有支持的文件，创建示例 policy_file
-    3. 使用递归分割器将文档分割成小块（chunk_size=500）
-    4. 限制最多60个片段（智谱AI限制64条，留余量）
-    5. 使用嵌入模型将文本转为向量
-    6. 存储到向量数据库
-    7. 创建 RAG 回答函数
-    
-    失败处理：
-    - 如果知识库加载失败，rag_func 设为 None
-    - 失败时打印警告，但不影响普通对话功能
-    """
-    # 使用当前文件所在目录作为基础路径
-    current_dir = Path(__file__).parent
-    # 【修改】使用 files 文件夹存放所有知识库文件
-    files_dir = current_dir / "files"
-    files_dir.mkdir(exist_ok=True)  # 如果目录不存在则创建
-    
-    policy_file = files_dir / "company_policy.txt"
-    
-    # ===== 创建示例政策文件 =====
-    # 【修改】支持多格式文件：从 files 目录加载 .txt 和 .md 文件
-    supported_patterns = ['*.txt', '*.md']
-    all_files = []
-    for pattern in supported_patterns:
-      all_files.extend(files_dir.glob(pattern))
-    
-    # 【修改】如果没有找到任何支持的文件，才创建默认示例
-    if not all_files:
-      with open(policy_file, "w", encoding="utf-8") as f:
-        f.write("""公司请假制度：
-        1. 年假：入职满1年享有5天带薪年假
-        2. 事假：需提前3天申请，无薪
-        3. 病假：需提供医院证明，带薪80%
-        4. 婚假：3天带薪
-
-        公司报销政策：
-        1. 差旅费：实报实销，需提供发票
-        2. 交通费：公交地铁全额报销
-        3. 餐饮费：出差期间每日限额200元
-        """)
-      all_files = [policy_file]
-
-    try:
-      # 加载所有支持的文件
-      all_documents = []
-      for file_path in all_files:
-        loader = TextLoader(str(file_path), encoding='utf-8')
-        docs = loader.load()
-        all_documents.extend(docs)
-        print(f"📄 加载文件: {file_path.name}")
-
-      # 【修改】使用 RecursiveCharacterTextSplitter 替代 CharacterTextSplitter
-      # 原因：RecursiveCharacterTextSplitter 会按优先级尝试多种分割符（段落->句子->词）
-      # 这样能产生更合理的文本块，比固定长度的 CharacterTextSplitter 效果更好
-      # chunk_size 从 200 增大到 500，减少总片段数，避免超过64条限制
-      text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size = 500,      # 【修改】从 200 增大到 500，减少片段数量
-        chunk_overlap = 50,
-        separators=["\n\n", "\n", "。", "；", " ", ""]  # 按优先级分割
-      )
-      texts = text_splitter.split_documents(all_documents)
-      
-      # 【新增】限制最多60个片段，避免超过智谱AI embedding API 的64条限制
-      # 智谱AI embed_documents 每次最多支持64条，超过会报错：
-      # "input数组最大不得超过64条"
-      if len(texts) > 60:
-        print(f"⚠️ 片段数 {len(texts)} 超过60，只取前60个")
-        texts = texts[:60]
-
-      # 构建向量库
-      # 【说明】现在片段数<=60，使用 from_documents 不会超过智谱AI 64条限制
-      api_key = os.getenv('ZHIPU_API_KEY')
-      if not api_key:
-        raise ValueError("ZHIPU_API_KEY 环境变量未设置")
-      embeddings = ZhipuAIEmbeddings(api_key=api_key)
-      vectorstore = DocArrayInMemorySearch.from_documents(texts, embeddings)
-
-      # 构建RAG链（手动组装，LangChain 1.x 方式）
-      self.rag_func = self._create_rag_func(vectorstore)
-      print(f"📚 知识库加载成功（共 {len(all_files)} 个文件，{len(texts)} 个片段）")
-    except Exception as e:
-      print(f"⚠️ 知识库加载失败: {e}")
-      import traceback
-      traceback.print_exc()
-      self.rag_func = None
-
-  def _create_rag_func(self, vectorstore):
-    """
-    创建 RAG 回答函数（手动组装组件）
-    
-    RAG 流程：
-    1. 检索 (Retrieve): 从向量库找相关文档
-    2. 增强 (Augment): 将文档作为上下文构建 Prompt
-    3. 生成 (Generate): LLM 基于上下文生成回答
-    
-    参数:
-        vectorstore: 向量数据库，存储了文档的向量表示
-    
-    返回:
-        rag_invoke 函数: 输入问题和stream参数，返回答答
-    """
-    # 获取检索器，search_kwargs={'k': 2} 表示返回最相似的2个文档
-    retriever = vectorstore.as_retriever(search_kwargs = {'k': 2})
-
-    # 构建 Prompt 模板，包含 {context} 和 {question} 两个占位符
-    prompt = ChatPromptTemplate.from_messages([
-      ('system', '你是一个公司政策助手，基于以下参考文档回答问题：\n\n{context}'),
-      ('human', '{question}')
+    # RAG 触发关键词集合（frozenset 查询效率高于 list）
+    # 当用户输入包含这些词时，优先路由到知识库模式
+    RAG_KEYWORDS = frozenset([
+        "公司", "政策", "请假", "报销", "年假", "病假", "制度",
+        "文件", "文档", "资料", "内容", "知识库",
+        "总结", "概括", "介绍", "说明", "描述",
+        "根据", "依据", "参考", "提到", "写道",
     ])
 
-    def format_docs(docs):
-      """将检索到的文档格式化为带编号的字符串"""
-      return "\n\n".join([f"[{i+1}] {doc.page_content}" for i, doc in enumerate(docs)])
+    # 偏好提取触发关键词
+    # 仅在用户输入包含这些词时才执行正则匹配，避免无效计算
+    PREF_KEYWORDS = frozenset(["我叫", "我喜欢", "我在"])
 
-    def rag_invoke(question, stream=False):
-      """
-      RAG 回答函数
-      
-      参数:
-          question: 用户问题
-          stream: 是否流式输出，默认False
-      
-      返回:
-          stream=False: 返回完整字符串
-          stream=True: 返回生成器，逐字 yield
-      """
-      # 步骤1: 检索相关文档
-      docs = retriever.invoke(question)
-      
-      # 步骤2: 格式化上下文
-      context = format_docs(docs)
-      
-      # 步骤3: 构建完整 Prompt
-      messages = prompt.format_messages(context = context, question = question)
-      
-      if stream:
-        # 流式输出：返回生成器，逐字 yield
-        for chunk in self.llm.stream(messages):
-          yield chunk.content
-      else:
-        # 普通输出：一次性返回完整回答
-        response = self.llm.invoke(messages)
-        return response.content
+    # 正则模式预编译（Python 正则编译一次后可复用，提升性能）
+    _RE_TOOL_NAME = re.compile(r"工具[：:]\s*(\w+)")
+    _RE_JSON = re.compile(r"\{[^{}]*\}")
+    _RE_NAME = re.compile(r"我叫(\w+)")
+    _RE_LIKE = re.compile(r"我喜欢(.+?)[。，！？\n]")
+    _RE_CITY = re.compile(r"我在(\w+)[市省住居]")
 
-    return rag_invoke
-  
-  def _need_rag(self, user_input):
-    """
-    判断是否需要使用知识库
-    
-    【2024-04-28 修改】扩展关键词列表，支持通用文件查询
-    
-    修改内容：
-    1. 原来只有公司政策关键词（请假、报销等）
-    2. 现在新增通用文件查询关键词，支持上传的任意文档
-    3. 新增关键词：文件、文档、总结、概括、根据、提到等
-    
-    触发条件：包含文件/文档相关关键词
-    """
-    keywords = [
-      # 【原】公司政策关键词
-      "公司", "政策", "请假", "报销", "年假", "病假", "制度",
-      # 【新增】通用文件查询关键词，支持用户上传的任意文档
-      "文件", "文档", "资料", "内容", "知识库",
-      "总结", "概括", "介绍", "说明", "描述",
-      "根据", "依据", "参考", "提到", "写道",
-      "什么是", "有哪些", "怎么", "如何", "为什么"
-    ]
-    return any(kw in user_input for kw in keywords)
+    # 工具名白名单（用于校验 LLM 选择的工具是否合法）
+    _VALID_TOOL_NAMES = frozenset(TOOLS.keys())
 
-  def chat(self, user_input, stream=False):
-    """
-    主对话函数 - 智能路由到不同处理模式
-    
-    处理逻辑：
-    1. 检测用户输入是否包含政策关键词
-    2. 如果是政策问题且知识库可用 → 使用 RAG 模式
-    3. 否则 → 使用普通对话模式
-    
-    模式说明：
-    - RAG 模式：不保存到记忆，避免知识库内容污染日常对话
-    - 普通模式：自动保存到记忆，支持上下文连贯
-    
-    参数:
-        user_input: 用户输入的文本
-        stream: 是否使用流式输出（打字机效果），默认False
-    
-    返回:
-        AI 的回答文本
-    """
-    self.message_count += 1
+    # -----------------------------------------------------------------
+    # 构造函数
+    # -----------------------------------------------------------------
+    def __init__(self, model: str = "glm-4") -> None:
+        """初始化 Agent
 
-    # ===== 判断是否需要 RAG =====
-    # 检查用户问题是否包含政策关键词
-    # 且知识库是否成功加载（rag_func 不为 None）
-    if self._need_rag(user_input) and self.rag_func:
-      # ===== RAG 模式 =====
-      # 基于知识库回答，不进入对话记忆
-      # 原因：知识库内容是客观政策，不需要记住
-      if stream:
-        print("🤖 AI [知识库]: ", end="", flush=True)
-        result = self.rag_func(user_input, stream=True)
-        return f"[知识库] {result}"
-      else:
-        result = self.rag_func(user_input, stream=False)
-        return f"[知识库] {result}"
+        参数:
+            model: 智谱AI模型名称，默认 "glm-4"
+        """
+        # 从环境变量读取 API Key
+        api_key = os.getenv("ZHIPU_API_KEY", "")
+        if not api_key:
+            logger.warning("ZHIPU_API_KEY 未设置，Agent 功能可能不可用")
 
-    else:
-      # ===== 普通对话模式 =====
-      # 1. 添加用户消息到记忆
-      self.memory.add_user_message(user_input)
-      
-      # 2. 构建完整消息列表（System + History + 当前消息）
-      messages = [self.system_message] + self.memory.get_messages()
-      
-      if stream:
-        # 流式输出：逐字显示，打字机效果
+        # 初始化两个 LLM 实例:
+        #   llm               - temperature=0.7，用于对话生成（有创造性）
+        #   llm_deterministic - temperature=0.0，用于意图分类、工具选择（稳定）
+        self.llm = ChatZhipuAI(
+            api_key=api_key, model=model, temperature=0.7
+        )
+        self.llm_deterministic = ChatZhipuAI(
+            api_key=api_key, model=model, temperature=0.0
+        )
+
+        # 构建 System Prompt（含当前时间 + CoT + 反幻觉 + 格式要求）
+        self.system_message = self._build_system_message()
+
+        # 初始化三层记忆系统
+        # max_short_term=6: 短期记忆最多保留6轮对话
+        # llm: 用于摘要压缩的 LLM 实例
+        self.memory = AgentMemory(max_short_term=6, llm=self.llm_deterministic)
+
+        # 会话统计
+        self.session_start = datetime.now()
+        self.message_count = 0
+
+        # RAG 知识库函数（初始为 None，_setup_rag() 成功后赋值）
+        self.rag_func: Optional[callable] = None
+        self._setup_rag()
+
+    # =================================================================
+    # System Prompt 构建
+    # =================================================================
+    def _build_system_message(self) -> SystemMessage:
+        """构建 System Prompt
+
+        System Prompt 的设计要点:
+        1. 注入当前时间（让 LLM 感知时间上下文）
+        2. 核心原则（准确优先、分步思考、用户导向）
+        3. 格式要求（Markdown、粗体、列表、段落）
+        4. 反幻觉指令（不确定时明确告知，不编造）
+        5. 禁止事项（不编造、不给出不确定建议）
+
+        返回:
+            SystemMessage: LangChain 系统消息对象
+        """
+        now = datetime.now()
+        weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+        current_time = f"{now.strftime('%Y年%m月%d日')} 星期{weekdays[now.weekday()]}"
+
+        content = (
+            f"你是一个专业、友好的 AI 助手，今天是{current_time}。\n\n"
+            "核心原则:\n"
+            "1. 准确优先: 只基于确定的信息回答，不确定时明确告知\n"
+            "2. 分步思考: 复杂问题先分析再回答，给出推理过程\n"
+            "3. 用户导向: 关注用户真正需要什么，不只是表面问题\n\n"
+            "回复格式要求:\n"
+            "- 使用 Markdown 格式\n"
+            "- 使用 **粗体** 突出关键信息\n"
+            "- 适当使用列表和段落让内容更易读\n"
+            "- 如果参考资料中没有相关信息，请明确说明'根据现有信息无法回答'\n\n"
+            "禁止事项:\n"
+            "- 不要编造不存在的信息\n"
+            "- 不要给出不确定的建议"
+        )
+        return SystemMessage(content=content)
+
+    # =================================================================
+    # 统一消息构建（消除重复代码）
+    # =================================================================
+    def _build_messages(self, include_history: bool = True) -> list[BaseMessage]:
+        """构建传入 LLM 的完整消息列表
+
+        消息结构: [SystemMessage(含长期偏好)] + [对话历史消息]
+
+        参数:
+            include_history: 是否包含对话历史（工具调用时通常设为 False）
+
+        返回:
+            list[BaseMessage]: 可直接传给 LLM 的消息列表
+        """
+        # System Prompt + 长期记忆偏好
+        system_content = self.system_message.content
+        facts_text = self.memory.get_facts_text()
+        if facts_text:
+            system_content = f"{system_content}\n\n{facts_text}"
+
+        messages: list[BaseMessage] = [SystemMessage(content=system_content)]
+        if include_history:
+            messages.extend(self.memory.get_messages())
+        return messages
+
+    # =================================================================
+    # 意图路由（三层策略：关键词 → RAG关键词 → LLM兜底）
+    # =================================================================
+    def _classify_intent(self, user_input: str) -> str:
+        """意图分类器
+
+        三层策略（性能与精度平衡）:
+        1. 关键词快速匹配（O(1)，零 LLM 成本）
+           - 遍历每个工具的 keywords 列表
+           - 任一关键词命中即返回对应意图
+        2. RAG 关键词匹配（O(k)，零 LLM 成本）
+           - 用户输入含"公司/政策/请假"等词 → 知识库
+        3. LLM 分类兜底（成本高，仅模糊请求触发）
+           - 构造分类 prompt 让 LLM 判断
+           - 输出不在预定义列表中时回退到"闲聊"
+
+        参数:
+            user_input: 用户输入文本
+
+        返回:
+            str: 意图名称（如"天气查询"、"闲聊"等）
+        """
+        # ---- 第一层: 关键词快速匹配 ----
+        for intent_name, intent_info in self.INTENTS.items():
+            if intent_info.get("handler") != "tool":
+                continue
+            for tname in intent_info.get("tools", []):
+                info = TOOLS.get(tname)
+                if info and any(kw in user_input for kw in info.get("keywords", [])):
+                    return intent_name
+
+        # ---- 第二层: RAG 关键词匹配 ----
+        if self.rag_func and any(kw in user_input for kw in self.RAG_KEYWORDS):
+            return "知识库问答"
+
+        # ---- 第三层: LLM 兜底（仅模糊请求） ----
+        try:
+            prompt = (
+                "你是意图分类器。将用户请求分类为以下类别之一:\n"
+                + "\n".join(f"- {name}" for name in self.INTENTS)
+                + f"\n\n用户请求: {user_input}\n\n只输出类别名称。"
+            )
+            response = self.llm_deterministic.invoke(
+                [HumanMessage(content=prompt)])
+            intent = response.content.strip()
+            if intent in self.INTENTS:
+                return intent
+        except Exception as e:
+            logger.warning(f"意图分类 LLM 调用失败: {e}")
+
+        return "闲聊"
+
+    # =================================================================
+    # Agent 工具调用（拆分为 6 个独立小方法）
+    # =================================================================
+    def _agent_tool_call(self, user_input: str, intent: str) -> ChatResult:
+        """Agent 工具调用主流程
+
+        6 步流水线:
+        Step 1: 选择工具和参数（LLM 判断）
+        Step 2: 执行前检查（规则引擎，零 LLM 成本）
+        Step 3: 执行工具（调用实际函数）
+        Step 4: 执行后评估（规则引擎，零 LLM 成本）
+        Step 5: 修正/重试（仅在失败时触发）
+        Step 6: 生成自然语言回答（LLM 包装）
+
+        参数:
+            user_input: 用户原始输入
+            intent: 意图分类结果
+
+        返回:
+            ChatResult: {"answer": str, "tool_calls": list, "mode": "工具调用"}
+        """
+        # 根据意图获取候选工具列表
+        tool_names = get_tool_by_intent(intent) or list(TOOLS.keys())
+        tools_desc = self._format_tools_desc(tool_names)
+
+        # Step 1: LLM 选择工具和参数
+        tool_name, params = self._select_tool(user_input, tools_desc)
+        tool_calls: list[ToolCallResult] = [
+            {"tool": tool_name, "params": params}]
+
+        # Step 2: 执行前检查（规则引擎修正明显错误）
+        tool_name, params, corrected = self._pre_check(
+            tool_name, params, tools_desc)
+        if corrected:
+            tool_calls.append(
+                {"tool": tool_name, "params": params, "corrected": True})
+
+        # Step 3: 执行工具
+        result = execute_tool(tool_name, params)
+
+        # Step 4: 执行后评估（检查是否返回错误信息）
+        is_good = self._post_check(tool_name, result)
+
+        # Step 5: 修正（仅在失败时触发，最多一次）
+        if not is_good:
+            tool_name, params, result = self._retry_tool(
+                user_input, tool_name, params, result, tools_desc
+            )
+            tool_calls.append(
+                {"tool": tool_name, "params": params, "retry": True})
+
+        # Step 6: 用 LLM 将工具结果包装成自然语言回答
+        answer = self._generate_tool_answer(
+            user_input, tool_name, params, result)
+        self._maybe_extract_preferences(user_input)
+
+        return {"answer": answer, "tool_calls": tool_calls, "mode": "工具调用"}
+
+    def _format_tools_desc(self, tool_names: list[str]) -> str:
+        """格式化工具描述文本（用于 LLM prompt）
+
+        输出示例:
+            - weather: 查询指定城市的天气 (参数: {"city": "城市名"})
+            - search: 搜索网络信息 (参数: {"query": "搜索词"})
+        """
+        return "\n".join(
+            f"- {name}: {TOOLS[name]['desc']} (参数: {TOOLS[name]['param']})"
+            for name in tool_names
+        )
+
+    def _select_tool(self, user_input: str, tools_desc: str) -> tuple[str, dict]:
+        """让 LLM 选择工具和参数
+
+        Prompt 工程要点:
+        - 明确告诉 LLM "用户请求"和"可用工具"
+        - 固定输出格式（工具名 + JSON参数），方便正则解析
+        - 使用 temperature=0.0 的确定性 LLM，减少随机性
+
+        返回:
+            (tool_name, params_dict)
+        """
+        prompt = (
+            f"用户请求: {user_input}\n\n"
+            f"可用工具:\n{tools_desc}\n\n"
+            "请选择合适的工具并输出参数:\n"
+            "工具: <工具名>\n"
+            "参数: <JSON格式参数>"
+        )
+        response = self.llm_deterministic.invoke(
+            [HumanMessage(content=prompt)])
+        return self._parse_tool_response(response.content)
+
+    def _parse_tool_response(self, text: str, default_tool: str = "search") -> tuple[str, dict]:
+        """解析 LLM 返回的工具选择文本
+
+        解析逻辑:
+        1. 用正则提取"工具: xxx"中的工具名
+        2. 用正则提取 JSON 参数
+        3. 任一失败则使用默认值
+
+        参数:
+            text: LLM 输出文本
+            default_tool: 默认工具名（解析失败时回退）
+
+        返回:
+            (tool_name, params_dict)
+        """
+        tool_match = self._RE_TOOL_NAME.search(text)
+        json_match = self._RE_JSON.search(text)
+
+        tool_name = tool_match.group(1) if tool_match else default_tool
+        try:
+            params = json.loads(json_match.group()) if json_match else {}
+        except json.JSONDecodeError:
+            params = {}
+
+        return tool_name, params
+
+    # =================================================================
+    # 执行前检查（规则引擎，替代 LLM 判断以节省 token）
+    # =================================================================
+    def _pre_check(self, tool_name: str, params: dict, tools_desc: str) -> tuple[str, dict, bool]:
+        """执行前检查 - 用规则引擎替代 LLM 判断
+
+        检查项（按优先级排序）:
+        1. 工具名是否在注册表中（防止 LLM 编造不存在的工具）
+        2. 参数是否为空（防止传入空 dict 导致工具报错）
+        3. 关键参数是否存在（如天气工具必须有 city）
+
+        参数:
+            tool_name: LLM 选择的工具名
+            params: LLM 生成的参数
+            tools_desc: 工具描述文本（重试时传给 LLM）
+
+        返回:
+            (corrected_tool, corrected_params, was_corrected)
+            was_corrected 为 True 表示本次检查做了修正
+        """
+        was_corrected = False
+
+        # 检查1: 工具名是否有效（防止 LLM 幻觉出不存在工具）
+        if tool_name not in TOOLS:
+            logger.info(f"[pre-check] 无效工具名 '{tool_name}'，回退到 search")
+            tool_name = "search"
+            params = {"query": str(params)} if params else {"query": "通用查询"}
+            was_corrected = True
+
+        # 检查2: 参数是否为空（空参数会导致多数工具报错）
+        if not params or not isinstance(params, dict):
+            logger.info(f"[pre-check] 参数为空，尝试推断默认值")
+            params = self._infer_params(tool_name)
+            was_corrected = True
+
+        # 检查3: 关键参数缺失时尝试推断
+        # 例如天气工具缺少 city，从其他参数值中推断城市名
+        param_info = TOOLS[tool_name].get("param", "")
+        if "city" in param_info and "city" not in params:
+            for k, v in params.items():
+                if isinstance(v, str) and len(v) <= 10:
+                    params = {"city": v}
+                    was_corrected = True
+                    break
+
+        return tool_name, params, was_corrected
+
+    def _infer_params(self, tool_name: str) -> dict:
+        """根据工具名推断默认参数（兜底策略）
+
+        当 LLM 没有提供参数或参数为空时，使用默认值避免工具报错。
+        """
+        defaults = {
+            "weather": {"city": "北京"},
+            "search": {"query": "通用查询"},
+            "calculator": {"expression": "0"},
+            "todo_add": {"task": "新待办"},
+            "todo_list": {},
+            "todo_complete": {"task_id": "1"},
+        }
+        return defaults.get(tool_name, {})
+
+    # =================================================================
+    # 执行后评估（规则引擎，替代 LLM 判断以节省 token）
+    # =================================================================
+    def _post_check(self, tool_name: str, result: str) -> bool:
+        """执行后评估 - 用规则判断替代 LLM
+
+        判断工具执行结果是否"成功"。失败信号包括:
+        - "[错误"、"[执行错误"、"计算错误"、"未找到"
+        - "暂无"（天气查询无该城市数据）
+        - "无效的"、"找不到"
+
+        参数:
+            tool_name: 执行的工具名
+            result: 工具返回结果字符串
+
+        返回:
+            bool: True 表示结果正常，False 表示检测到失败信号
+        """
+        failure_signals = [
+            "[错误", "[执行错误", "计算错误", "未找到",
+            "暂无", "无效的", "找不到",
+        ]
+        is_bad = any(sig in result for sig in failure_signals)
+        if is_bad:
+            logger.info(f"[post-check] 工具 '{tool_name}' 执行结果异常: {result[:60]}")
+        return not is_bad
+
+    def _retry_tool(
+        self, user_input: str, tool_name: str, params: dict,
+        result: str, tools_desc: str
+    ) -> tuple[str, dict, str]:
+        """工具执行失败后重试
+
+        重试策略:
+        1. 特殊处理: weather 查询失败时，自动切换到 search 搜索天气信息
+        2. 通用处理: 让 LLM 重新选择工具，可能换用更合适的工具
+        3. 兜底: 如果重试仍失败，返回原始结果避免无限循环
+
+        参数:
+            user_input: 用户原始请求
+            tool_name: 失败的工具名
+            params: 失败的参数
+            result: 失败的返回结果
+            tools_desc: 可用工具描述
+
+        返回:
+            (new_tool, new_params, new_result)
+        """
+        logger.info(f"[retry] 工具 '{tool_name}' 失败，尝试修正")
+
+        # 策略1: weather 查询失败，切换到 search 兜底
+        if tool_name == "weather" and "暂无" in result:
+            fallback_result = execute_tool(
+                "search", {"query": f"{params.get('city', '')}天气"})
+            return "search", {"query": f"{params.get('city', '')}天气"}, fallback_result
+
+        # 策略2: 让 LLM 重新选择工具
+        retry_prompt = (
+            f"任务'{user_input}'执行失败。\n"
+            f"失败: {tool_name}({params}) → {result[:100]}\n\n"
+            f"可用工具:\n{tools_desc}\n\n"
+            "请输出修正:\n工具: <工具名>\n参数: <JSON格式参数>"
+        )
+        try:
+            retry_response = self.llm_deterministic.invoke(
+                [HumanMessage(content=retry_prompt)]
+            )
+            new_tool, new_params = self._parse_tool_response(
+                retry_response.content, default_tool=tool_name
+            )
+            new_result = execute_tool(new_tool, new_params)
+            return new_tool, new_params, new_result
+        except Exception as e:
+            logger.warning(f"[retry] 重试失败: {e}")
+            return tool_name, params, result
+
+    def _generate_tool_answer(
+        self, user_input: str, tool_name: str, params: dict, result: str
+    ) -> str:
+        """基于工具执行结果生成自然语言回答
+
+        将结构化的工具结果包装成用户友好的自然语言。
+        失败时回退到直接返回原始结果。
+
+        参数:
+            user_input: 用户原始请求
+            tool_name: 执行的工具名
+            params: 工具参数
+            result: 工具返回结果
+
+        返回:
+            str: 自然语言回答
+        """
+        answer_prompt = (
+            f"用户请求: {user_input}\n"
+            f"工具调用: {tool_name}({params})\n"
+            f"工具返回: {result}\n\n"
+            "请用自然语言给用户一个简洁友好的回答（使用Markdown格式）:"
+        )
+        try:
+            response = self.llm.invoke([HumanMessage(content=answer_prompt)])
+            return response.content
+        except Exception as e:
+            logger.error(f"生成回答失败: {e}")
+            return f"工具执行结果: {result}"
+
+    # =================================================================
+    # RAG 知识库（检索增强生成）
+    # =================================================================
+    def _setup_rag(self) -> None:
+        """初始化知识库
+
+        流程:
+        1. 扫描 files/ 目录下的 .txt 和 .md 文件
+        2. 如果没有文件，创建默认示例政策文件
+        3. 文本分片（chunk_size=500，overlap=50）
+        4. 向量化并构建内存向量库（DocArrayInMemorySearch）
+        5. 构建 RAG 回答函数
+
+        异常处理: 任意步骤失败时记录错误，rag_func 设为 None
+        """
+        files_dir = Path(__file__).parent / "files"
+        files_dir.mkdir(exist_ok=True)
+
+        # 扫描支持格式的文件
+        all_files = []
+        for pattern in ("*.txt", "*.md"):
+            all_files.extend(files_dir.glob(pattern))
+
+        # 没有文件时创建默认示例
+        if not all_files:
+            self._create_default_policy(files_dir)
+            all_files = [files_dir / "company_policy.txt"]
+
+        try:
+            # 加载所有文档
+            documents = []
+            for fp in all_files:
+                documents.extend(TextLoader(str(fp), encoding="utf-8").load())
+                logger.info(f"[RAG] 加载文件: {fp.name}")
+
+            # 文本分片
+            # chunk_size: 每个片段最大字符数
+            # chunk_overlap: 相邻片段重叠字符数（保证语义连贯）
+            # separators: 优先按段落分割，其次按句子、空格
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=500, chunk_overlap=50,
+                separators=["\n\n", "\n", "。", "；", " ", ""]
+            )
+            texts = splitter.split_documents(documents)
+
+            # 智谱AI embedding 有 64 条上限，超过则截断
+            if len(texts) > 60:
+                logger.warning(f"[RAG] 片段数 {len(texts)} 超过60，截断")
+                texts = texts[:60]
+
+            # 构建向量库
+            api_key = os.getenv("ZHIPU_API_KEY")
+            if not api_key:
+                raise ValueError("ZHIPU_API_KEY 未设置")
+
+            embeddings = ZhipuAIEmbeddings(api_key=api_key)
+            vectorstore = DocArrayInMemorySearch.from_documents(
+                texts, embeddings)
+            self.rag_func = self._create_rag_func(vectorstore)
+            logger.info(f"[RAG] 知识库就绪: {len(all_files)} 文件, {len(texts)} 片段")
+        except Exception as e:
+            logger.error(f"[RAG] 加载失败: {e}")
+            self.rag_func = None
+
+    def _create_default_policy(self, files_dir: Path) -> None:
+        """创建默认示例政策文件
+
+        当 files/ 目录为空时自动创建，作为演示用途。
+        """
+        policy_file = files_dir / "company_policy.txt"
+        policy_file.write_text(
+            "公司请假制度：\n"
+            "1. 年假：入职满1年享有5天带薪年假\n"
+            "2. 事假：需提前3天申请，无薪\n"
+            "3. 病假：需提供医院证明，带薪80%\n"
+            "4. 婚假：3天带薪\n\n"
+            "公司报销政策：\n"
+            "1. 差旅费：实报实销，需提供发票\n"
+            "2. 交通费：公交地铁全额报销\n"
+            "3. 餐饮费：出差期间每日限额200元\n",
+            encoding="utf-8"
+        )
+
+    def _create_rag_func(self, vectorstore) -> callable:
+        """创建 RAG 回答函数
+
+        RAG Prompt 工程要点:
+        1. 明确角色定位（知识库助手）
+        2. 反幻觉指令（只基于参考文档，没有就明说）
+        3. 引用标注（[1][2]）
+        4. 禁止编造
+
+        参数:
+            vectorstore: 向量数据库实例
+
+        返回:
+            callable: rag_invoke(question, stream=False) 函数
+        """
+        retriever = vectorstore.as_retriever(search_kwargs={"k": 2})
+
+        prompt = ChatPromptTemplate.from_messages([
+            ("system",
+             "你是一个专业的知识库助手。请基于以下参考文档回答问题。\n\n"
+             "重要规则:\n"
+             "1. 只基于参考文档中的信息回答\n"
+             '2. 如果参考文档中没有相关信息，请明确说明"根据现有文档无法回答"\n'
+             "3. 引用信息时标注来源编号，如[1][2]\n"
+             "4. 不要编造文档中不存在的内容\n\n"
+             "参考文档:\n{context}"),
+            ("human", "{question}")
+        ])
+
+        def format_docs(docs):
+            """将检索到的文档格式化为带编号的字符串"""
+            return "\n\n".join(f"[{i+1}] {doc.page_content}" for i, doc in enumerate(docs))
+
+        def rag_invoke(question: str, stream: bool = False):
+            """RAG 回答函数
+
+            参数:
+                question: 用户问题
+                stream: True 返回流式生成器，False 返回完整字符串
+            """
+            docs = retriever.invoke(question)
+            context = format_docs(docs)
+            messages = prompt.format_messages(
+                context=context, question=question)
+
+            if stream:
+                return self.llm.stream(messages)
+            return self.llm.invoke(messages).content
+
+        return rag_invoke
+
+    # =================================================================
+    # 偏好提取（条件触发，避免每次对话都执行）
+    # =================================================================
+    def _maybe_extract_preferences(self, user_input: str) -> None:
+        """条件触发偏好提取
+
+        仅在用户输入包含明确偏好声明关键词时才执行正则匹配。
+        提取的偏好存入长期记忆，跨会话保留。
+
+        支持提取:
+        - 姓名: "我叫张三" → {"姓名": "张三"}
+        - 喜好: "我喜欢打篮球" → {"喜好": "打篮球"}
+        - 城市: "我在北京住" → {"城市": "北京"}
+
+        参数:
+            user_input: 用户输入文本
+        """
+        # 快速过滤：不含关键词时直接返回
+        if not any(kw in user_input for kw in self.PREF_KEYWORDS):
+            return
+
+        # 使用预编译正则提取，比字符串 split 更鲁棒
+        if (m := self._RE_NAME.search(user_input)):
+            self.memory.store_fact("姓名", m.group(1))
+            logger.info(f"[偏好] 提取姓名: {m.group(1)}")
+
+        if (m := self._RE_LIKE.search(user_input)):
+            self.memory.store_fact("喜好", m.group(1))
+            logger.info(f"[偏好] 提取喜好: {m.group(1)}")
+
+        if (m := self._RE_CITY.search(user_input)):
+            self.memory.store_fact("城市", m.group(1))
+            logger.info(f"[偏好] 提取城市: {m.group(1)}")
+
+    # =================================================================
+    # 主对话入口（统一路由，消除 chat/chat_stream 重复逻辑）
+    # =================================================================
+    def chat(self, user_input: str) -> ChatResult:
+        """非流式对话入口
+
+        适合: 命令行交互、后台任务、不需要实时显示的场景
+
+        参数:
+            user_input: 用户输入文本
+
+        返回:
+            ChatResult: {"answer": str, "mode": str, "tool_calls": list}
+        """
+        self.message_count += 1
+        intent, handler = self._resolve_intent(user_input)
+
+        if handler == "tool":
+            return self._agent_tool_call(user_input, intent)
+
+        if handler == "rag" and self.rag_func:
+            try:
+                answer = self.rag_func(user_input, stream=False)
+                return {"answer": answer, "mode": "知识库", "tool_calls": []}
+            except Exception as e:
+                logger.warning(f"[RAG] 降级为对话: {e}")
+
+        return self._chat_mode(user_input)
+
+    def chat_stream(self, user_input: str) -> Iterator[StreamEvent]:
+        """流式对话生成器
+
+        适合: Web 前端 SSE 实时打字机效果
+        每次 yield 一个事件字典，前端可实时渲染
+
+        事件类型:
+        - {"type": "mode", "content": "工具调用"}     → 显示模式标签
+        - {"type": "tool_call", "content": [...]}   → 显示工具调用卡片
+        - {"type": "text", "content": "字"}         → 追加显示字符
+        - {"type": "done"}                          → 流结束标记
+
+        参数:
+            user_input: 用户输入文本
+
+        返回:
+            Iterator[StreamEvent]: 事件生成器
+        """
+        self.message_count += 1
+        intent, handler = self._resolve_intent(user_input)
+
+        if handler == "tool":
+            # 工具调用结果本身不能流式（需等执行完成），
+            # 但可以将最终回答逐字流式返回
+            result = self._agent_tool_call(user_input, intent)
+            yield {"type": "mode", "content": result["mode"]}
+            yield {"type": "tool_call", "content": result["tool_calls"]}
+            for char in result["answer"]:
+                yield {"type": "text", "content": char}
+            yield {"type": "done"}
+            return
+
+        if handler == "rag" and self.rag_func:
+            yield {"type": "mode", "content": "知识库"}
+            try:
+                for chunk in self.rag_func(user_input, stream=True):
+                    # chunk 可能是 AIMessageChunk 或 str，做兼容处理
+                    content = chunk.content if hasattr(
+                        chunk, "content") else chunk
+                    yield {"type": "text", "content": content}
+                yield {"type": "done"}
+                return
+            except Exception as e:
+                logger.warning(f"[RAG] 流式降级: {e}")
+
+        yield {"type": "mode", "content": "对话"}
+        for event in self._chat_stream_mode(user_input):
+            yield event
+
+    def _resolve_intent(self, user_input: str) -> tuple[str, str]:
+        """统一意图解析
+
+        消除 chat() 和 chat_stream() 中重复的意图分类代码。
+
+        参数:
+            user_input: 用户输入
+
+        返回:
+            (intent, handler) 元组
+        """
+        intent = self._classify_intent(user_input)
+        handler = self.INTENTS.get(intent, {}).get("handler", "chat")
+        logger.info(f"[路由] 意图={intent}, 模式={handler}")
+        return intent, handler
+
+    def _chat_mode(self, user_input: str) -> ChatResult:
+        """普通对话模式（非流式）
+
+        流程:
+        1. 保存用户消息到短期记忆
+        2. 构建完整消息（System + 历史）
+        3. 调用 LLM 生成回答
+        4. 保存 AI 回复到短期记忆
+        5. 条件提取用户偏好
+        """
+        self.memory.add_message("user", user_input)
+        messages = self._build_messages()
+
+        try:
+            response = self.llm.invoke(messages)
+            answer = response.content
+        except Exception as e:
+            logger.error(f"[LLM] 调用失败: {e}")
+            answer = "抱歉，服务暂时不可用，请稍后再试。"
+
+        self.memory.add_message("ai", answer)
+        self._maybe_extract_preferences(user_input)
+        return {"answer": answer, "mode": "对话", "tool_calls": []}
+
+    def _chat_stream_mode(self, user_input: str) -> Iterator[StreamEvent]:
+        """普通对话模式（流式）
+
+        与非流式模式的区别:
+        - 使用 llm.stream() 而非 llm.invoke()
+        - 逐个 chunk yield，前端可实时显示
+        - 需要累积 full_response 再保存到记忆
+        """
+        self.memory.add_message("user", user_input)
+        messages = self._build_messages()
+
         full_response = ""
-        print("🤖 AI: ", end="", flush=True)
-        for chunk in self.llm.stream(messages):
-          content = chunk.content
-          print(content, end="", flush=True)
-          full_response += content
-        print()  # 最后换行
-        # 3. 添加 AI 回复到记忆（保存完整内容）
-        self.memory.add_ai_message(full_response)
-        return full_response
-      else:
-        # 普通输出：一次性返回完整回答
-        # 3. 调用 LLM 生成回答
-        response = self.llm.invoke(messages)
-        
-        # 4. 添加 AI 回复到记忆
-        self.memory.add_ai_message(response.content)
-        
-        return response.content
+        try:
+            for chunk in self.llm.stream(messages):
+                content = chunk.content
+                full_response += content
+                yield {"type": "text", "content": content}
+        except Exception as e:
+            logger.error(f"[LLM] 流式调用失败: {e}")
+            yield {"type": "text", "content": "抱歉，服务暂时不可用。"}
 
-  def chat_stream(self, user_input):
+        self.memory.add_message("ai", full_response)
+        self._maybe_extract_preferences(user_input)
+        yield {"type": "done"}
+
+    # =================================================================
+    # 会话管理
+    # =================================================================
+    def reset_conversation(self) -> str:
+        """重置对话
+
+        清空短期记忆，但保留长期偏好（用户姓名、喜好、城市等）。
+        适合: 用户想"换个话题"但不想丢失已识别的偏好。
+        """
+        self.memory.new_session()
+        self.message_count = 0
+        self.session_start = datetime.now()
+        return "对话历史已清空（偏好已保留）"
+
+    def clear_all(self) -> str:
+        """完全清空
+
+        清空短期记忆 + 长期偏好 + 摘要。
+        适合: 全新用户或测试场景。
+        """
+        self.memory.clear()
+        self.message_count = 0
+        self.session_start = datetime.now()
+        return "所有记忆和偏好已清空"
+
+    def save_conversation(self, filename: Optional[str] = None) -> str:
+        """保存对话历史到 JSON 文件
+
+        保存内容:
+        - 会话开始时间
+        - 消息数量统计
+        - 完整对话历史（短期记忆）
+        - 长期偏好键值对
+        - 摘要内容
+
+        参数:
+            filename: 可选，自定义文件名
+
+        返回:
+            str: 保存成功提示信息
+        """
+        if filename is None:
+            filename = f"langchain_chat_{self.session_start.strftime('%Y%m%d_%H%M%S')}.json"
+
+        data = {
+            "session_start": self.session_start.isoformat(),
+            "message_count": self.message_count,
+            "memory": [
+                {"role": type(m).__name__, "content": m.content}
+                for m in self.memory.get_messages()
+            ],
+            "long_term": dict(self.memory.long_term),
+            "summary": self.memory.summary,
+        }
+        Path(filename).write_text(json.dumps(
+            data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return f"对话已保存到：{filename}"
+
+    def show_stats(self) -> dict:
+        """显示会话统计信息
+
+        返回:
+            dict: {
+                "duration_minutes": 会话时长（分钟）,
+                "message_count": 消息总数,
+                "memory_length": 短期记忆消息数,
+                "long_term_facts": 长期偏好数量,
+                "has_summary": 是否有摘要,
+            }
+        """
+        duration = datetime.now() - self.session_start
+        return {
+            "duration_minutes": duration.seconds // 60,
+            "message_count": self.message_count,
+            "memory_length": len(self.memory.get_messages()),
+            "long_term_facts": len(self.memory.long_term),
+            "has_summary": bool(self.memory.summary),
+        }
+
+    def get_preferences(self) -> dict:
+        """获取用户偏好（长期记忆）
+
+        返回:
+            dict: {"姓名": "xxx", "喜好": "xxx", "城市": "xxx"}
+        """
+        return dict(self.memory.long_term)
+
+
+# =====================================================================
+# 命令行运行
+# =====================================================================
+def run_chatbot() -> None:
+    """命令行交互模式
+
+    用法:
+        python langchain_chatbot.py
+
+    命令:
+        quit  - 退出并显示统计
+        reset - 重置对话（保留偏好）
+        clear - 完全清空（包括偏好）
+        save  - 保存对话到 JSON
+        stats - 显示当前统计
     """
-    流式对话生成器 - 逐字返回 AI 回复（支持 RAG）
-    
-    用于 SSE (Server-Sent Events) 流式输出到前端
-    
-    参数:
-        user_input: 用户输入的文本
-    
-    返回:
-        生成器，每次 yield 一个字符或片段
-    """
-    self.message_count += 1
+    print("=" * 50)
+    print("LangChain 智能 Agent 系统")
+    print("=" * 50)
+    print("功能: 智能路由 | 工具调用 | RAG知识库 | 三层记忆 | 自我反思")
+    print("命令: quit / reset / save / stats / clear")
+    print("=" * 50)
 
-    # 判断是否需要使用知识库
-    if self._need_rag(user_input) and self.rag_func:
-      # ===== RAG 流式模式 =====
-      # 基于知识库回答，不进入对话记忆
-      yield "[知识库] "
-      
-      # 调用 RAG 函数进行流式输出
-      full_response = "[知识库] "
-      for chunk in self.rag_func(user_input, stream=True):
-        full_response += chunk
-        yield chunk
-        
-    else:
-      # ===== 普通对话流式模式 =====
-      # 添加用户消息到记忆
-      self.memory.add_user_message(user_input)
-      messages = [self.system_message] + self.memory.get_messages()
+    bot = LangChainSmartBot()
 
-      # 流式输出：逐字返回
-      full_response = ""
-      for chunk in self.llm.stream(messages):
-        content = chunk.content
-        full_response += content
-        yield content
+    while True:
+        user_input = input("\n你: ").strip()
+        if not user_input:
+            continue
 
-      # 保存完整回复到记忆
-      self.memory.add_ai_message(full_response)
+        cmd = user_input.lower()
+        if cmd == "quit":
+            print(f"会话统计: {bot.show_stats()}")
+            break
+        if cmd == "reset":
+            print(bot.reset_conversation())
+            continue
+        if cmd == "clear":
+            print(bot.clear_all())
+            continue
+        if cmd == "save":
+            print(bot.save_conversation())
+            continue
+        if cmd == "stats":
+            print(bot.show_stats())
+            continue
 
-  def reset_conversation(self):
-    """
-    清空对话历史，用于开始新的对话会话
-    """
-    self.memory.clear()
-    self.message_count = 0
-    self.session_start = datetime.now()
-    return '对话历史已清空'
-
-  def save_conversation(self, filename = None):
-    """
-    保存对话历史到 JSON 文件
-    
-    参数:
-        filename: 保存文件名，默认自动生成（带时间戳）
-    
-    返回:
-        保存成功的提示信息
-    """
-    # 自动生成文件名：langchain_chat_年月日_时分秒.json
-    if filename is None:
-      filename = f"langchain_chat_{self.session_start.strftime('%Y%m%d_%H%M%S')}.json"
-    
-    # 将消息对象转为可序列化的字典列表
-    messages = self.memory.get_messages()
-    data = {
-      'session_start': self.session_start.isoformat(),
-      'message_count': self.message_count,
-      'memory': [{'role': type(m).__name__, 'content': m.content} for m in messages]
-    }
-
-    # 写入 JSON 文件
-    with open(filename, 'w', encoding = 'utf-8') as f:
-      json.dump(data, f, ensure_ascii=False, indent = 2)
-
-    return f"对话已保存到：{filename}"
-
-  def show_stats(self):
-    """
-    显示会话统计信息
-    
-    返回:
-        包含会话时长、消息数量、记忆长度的字典
-    """
-    duration = datetime.now() - self.session_start
-    return {
-      "duration_minutes": duration.seconds // 60,
-      "message_count": self.message_count,
-      "memory_length": len(self.memory.get_messages())
-    }
+        result = bot.chat(user_input)
+        mode_label = {"工具调用": "[工具]", "知识库": "[知识库]",
+                      "对话": ""}.get(result["mode"], "")
+        print(f"AI {mode_label}: {result['answer']}")
 
 
-def run_chatbot():
-  """
-  运行对话机器人的主循环
-  
-  流程：
-  1. 打印欢迎信息和命令说明
-  2. 初始化机器人（加载知识库）
-  3. 进入交互循环，等待用户输入
-  4. 根据输入类型（命令或对话）执行相应操作
-  
-  支持的命令：
-  - quit: 退出程序，显示会话统计
-  - reset: 清空对话记忆
-  - save: 保存对话历史到文件
-  - stats: 显示当前会话统计
-  - stream: 切换流式输出模式
-  """
-  # ===== 欢迎信息 =====
-  print("=" * 50)
-  print("🤖 LangChain 智能对话机器人")
-  print("=" * 50)
-  print("功能：普通对话 | RAG知识库 | 多轮记忆 | 流式输出")
-  print("命令：")
-  print("  quit   - 退出")
-  print("  reset  - 清空记忆")
-  print("  save   - 保存对话")
-  print("  stats  - 显示统计")
-  print("  stream - 切换流式输出模式")
-  print("=" * 50)
-
-  # ===== 初始化机器人 =====
-  # 此时会加载知识库，如果失败会打印警告
-  bot = LangChainSmartBot()
-  
-  # 流式输出模式开关
-  stream_mode = False
-
-  # ===== 交互主循环 =====
-  while True:
-    # 获取用户输入
-    user_input = input("\n👤 你: ").strip()
-
-    # 忽略空输入
-    if not user_input:
-      continue
-    
-    # ===== 命令处理 =====
-    if user_input.lower() == 'quit':
-      # 退出命令：显示统计并结束
-      stats = bot.show_stats()
-      print(f"\n📊 会话统计: {stats}")
-      print("👋 再见！")
-      break
-      
-    elif user_input.lower() == 'reset':
-      # 重置命令：清空记忆
-      result = bot.reset_conversation()
-      print(f"🔄 {result}")
-      continue
-      
-    elif user_input.lower() == 'save':
-      # 保存命令：导出对话历史
-      result = bot.save_conversation()
-      print(f"💾 {result}")
-      continue
-      
-    elif user_input.lower() == 'stats':
-      # 统计命令：显示当前状态
-      stats = bot.show_stats()
-      print(f"📊 {stats}")
-      continue
-
-    elif user_input.lower() == 'stream':
-      # 流式输出命令：切换模式
-      stream_mode = not stream_mode
-      print(f"🔄 流式输出模式：{stream_mode}")
-      continue
-
-    # ===== 对话处理 =====
-    # 非命令输入，交由 chat 方法处理
-    # 根据 stream_mode 决定是否使用流式输出
-    if stream_mode:
-      response = bot.chat(user_input, stream=True)
-      # 流式输出已经在 chat 方法中打印，这里不需要再打印
-    else:
-      response = bot.chat(user_input, stream=False)
-      print(f"🤖 AI: {response}")
-
-
-# ===== 程序入口 =====
-if __name__ == '__main__':
-  run_chatbot()
-  
-# ===== 扩展学习 =====
-# 1. 尝试修改 company_policy.txt 添加新政策，看 RAG 如何回答
-# 2. 调整 _need_rag() 中的 keywords，改变触发 RAG 的条件
-# 3. 添加更多命令，如 'memory' 查看当前记忆内容
-# 4. 将聊天记录保存为 Markdown 格式，更易阅读
-# 5. 尝试用不同的 Prompt 模板改变 AI 的回答风格
+if __name__ == "__main__":
+    run_chatbot()
